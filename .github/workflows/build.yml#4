@@ -1,0 +1,737 @@
+name: APK olustur
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Proje dosyalarini yaz
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'SSEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.smashslither.web"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.smashslither.web"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'SSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="true"
+                  android:hardwareAccelerated="true"
+                  android:label="Turkish Smash"
+                  android:theme="@style/AppTheme"
+                  android:usesCleartextTraffic="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:windowSoftInputMode="adjustResize"
+                      android:screenOrientation="sensorLandscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/smashslither/web/MainActivity.kt')"
+          cat > 'app/src/main/java/com/smashslither/web/MainActivity.kt' <<'SSEOF'
+          package com.smashslither.web
+
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.inputmethod.InputMethodManager
+          import android.webkit.WebChromeClient
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.TextView
+          import org.json.JSONObject
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+
+              private lateinit var webView: WebView
+              private lateinit var startPanel: View
+              private lateinit var controls: View
+              private lateinit var boostRing: View
+              private lateinit var zoomLabel: TextView
+              private lateinit var nickInput: EditText
+
+              // Zoom sinirlari (dar tutuldu, adil kalsin)
+              private val zoomMin = 0.75f
+              private val zoomMax = 1.5f
+              private val zoomStep = 1.125f
+              private var zoom = 1.0f
+
+              private var pageReady = false
+              private var pendingJs: String? = null
+
+              @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      val lp = window.attributes
+                      lp.layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                      window.attributes = lp
+                  }
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  setContentView(R.layout.activity_main)
+                  enterImmersive()
+
+                  webView = findViewById(R.id.webView)
+                  startPanel = findViewById(R.id.startPanel)
+                  controls = findViewById(R.id.controls)
+                  boostRing = findViewById(R.id.boostRing)
+                  zoomLabel = findViewById(R.id.zoomLabel)
+                  nickInput = findViewById(R.id.nickInput)
+
+                  val prefs = getSharedPreferences("ss", MODE_PRIVATE)
+                  nickInput.setText(prefs.getString("nick", "") ?: "")
+
+                  webView.apply {
+                      setBackgroundColor(Color.BLACK)
+                      setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                      overScrollMode = View.OVER_SCROLL_NEVER
+                      isLongClickable = false
+                      setOnLongClickListener { true }
+                      settings.apply {
+                          javaScriptEnabled = true
+                          domStorageEnabled = true
+                          mediaPlaybackRequiresUserGesture = false
+                          mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                          cacheMode = WebSettings.LOAD_DEFAULT
+                          setSupportZoom(false)
+                          builtInZoomControls = false
+                          displayZoomControls = false
+                      }
+                      webChromeClient = WebChromeClient()
+                      webViewClient = object : WebViewClient() {
+                          override fun onPageFinished(view: WebView?, url: String?) {
+                              pageReady = true
+                              injectHelper()
+                              applyZoom()
+                              pendingJs?.let {
+                                  js(it)
+                                  pendingJs = null
+                              }
+                          }
+                      }
+                      loadUrl("https://slither.io")
+                  }
+
+                  findViewById<Button>(R.id.btnPlay).setOnClickListener {
+                      val nick = nickInput.text.toString().trim().take(20)
+                      prefs.edit().putString("nick", nick).apply()
+                      val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                      imm.hideSoftInputFromWindow(nickInput.windowToken, 0)
+                      startPanel.visibility = View.GONE
+                      controls.visibility = View.VISIBLE
+                      enterImmersive()
+                      val script = enterGameJs(nick)
+                      if (pageReady) js(script) else pendingJs = script
+                  }
+
+                  findViewById<Button>(R.id.btnZoomIn).setOnClickListener {
+                      zoom = (zoom * zoomStep).coerceAtMost(zoomMax)
+                      applyZoom()
+                  }
+                  findViewById<Button>(R.id.btnZoomOut).setOnClickListener {
+                      zoom = (zoom / zoomStep).coerceAtLeast(zoomMin)
+                      applyZoom()
+                  }
+
+                  // HIZ: basili tut = hizlan, birak = dur
+                  findViewById<Button>(R.id.btnBoost).setOnTouchListener { v, ev ->
+                      when (ev.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              v.isPressed = true
+                              boostRing.animate().scaleX(1.08f).scaleY(1.08f).setDuration(80).start()
+                              js("if(window.setAcceleration){window.setAcceleration(1);}")
+                          }
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                              v.isPressed = false
+                              boostRing.animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                              js("if(window.setAcceleration){window.setAcceleration(0);}")
+                          }
+                      }
+                      true
+                  }
+              }
+
+              private fun enterGameJs(nick: String): String {
+                  val q = JSONObject.quote(nick)
+                  return """
+                      (function(){
+                        var name = $q;
+                        function go(){
+                          try {
+                            var n = document.getElementById('nick');
+                            if (n && name) { n.value = name; }
+                            if (typeof window.connect === 'function') { window.connect(); }
+                          } catch (e) {}
+                        }
+                        setTimeout(go, 600);
+                      })();
+                  """.trimIndent()
+              }
+
+              // Zoom: oyunun gsc degiskenini carpar. Sadece zoom 1 degilken calisir (hafif).
+              private fun injectHelper() {
+                  js(
+                      """
+                      (function(){
+                        if (window.__ss) return;
+                        var s = window.__ss = { zoom: 1 };
+                        var last = null, base = null;
+                        function tick(){
+                          try {
+                            if (s.zoom !== 1 || last !== null) {
+                              if (typeof window.gsc === 'number') {
+                                if (last === null || window.gsc !== last) { base = window.gsc; }
+                                window.gsc = base * s.zoom;
+                                last = (s.zoom === 1) ? null : window.gsc;
+                              }
+                            }
+                          } catch (e) {}
+                          requestAnimationFrame(tick);
+                        }
+                        requestAnimationFrame(tick);
+                      })();
+                      """.trimIndent()
+                  )
+              }
+
+              private fun applyZoom() {
+                  js("if(window.__ss){window.__ss.zoom=${String.format(Locale.US, "%.4f", zoom)};}")
+                  zoomLabel.text = String.format(Locale.US, "x%.2f", zoom)
+              }
+
+              private fun js(code: String) {
+                  webView.evaluateJavascript(code, null)
+              }
+
+              private fun enterImmersive() {
+                  @Suppress("DEPRECATION")
+                  window.decorView.systemUiVisibility = (
+                      View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          or View.SYSTEM_UI_FLAG_FULLSCREEN
+                          or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                          or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                          or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                      )
+              }
+
+              override fun onWindowFocusChanged(hasFocus: Boolean) {
+                  super.onWindowFocusChanged(hasFocus)
+                  if (hasFocus) enterImmersive()
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onBackPressed() {
+                  if (controls.visibility == View.VISIBLE) {
+                      // Oyundan cik: giris paneline don, oyunu bastan yukle
+                      controls.visibility = View.GONE
+                      startPanel.visibility = View.VISIBLE
+                      pageReady = false
+                      pendingJs = null
+                      webView.loadUrl("https://slither.io")
+                  } else {
+                      super.onBackPressed()
+                  }
+              }
+
+              override fun onPause() {
+                  webView.onPause()
+                  super.onPause()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  webView.onResume()
+              }
+
+              override fun onDestroy() {
+                  webView.destroy()
+                  super.onDestroy()
+              }
+          }
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/smashslither/web/SnakeArtView.kt')"
+          cat > 'app/src/main/java/com/smashslither/web/SnakeArtView.kt' <<'SSEOF'
+          package com.smashslither.web
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RadialGradient
+          import android.graphics.Shader
+          import android.os.SystemClock
+          import android.util.AttributeSet
+          import android.view.View
+          import kotlin.math.PI
+          import kotlin.math.cos
+          import kotlin.math.max
+          import kotlin.math.sin
+
+          /** Giris paneli arka plani: kirmizi zemin, ay-yildiz ve hareket eden yilanlar (kodla cizilir). */
+          class SnakeArtView @JvmOverloads constructor(
+              context: Context,
+              attrs: AttributeSet? = null
+          ) : View(context, attrs) {
+
+              private class SnakeSpec(
+                  val y: Float,
+                  val amp: Float,
+                  val r: Float,
+                  val speed: Float,
+                  val phase: Float,
+                  val dir: Int,
+                  val c1: Int,
+                  val c2: Int
+              )
+
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val density = resources.displayMetrics.density
+              private var bg: RadialGradient? = null
+              private val crescent = Path()
+              private val star = Path()
+
+              private val snakes = listOf(
+                  SnakeSpec(0.16f, 0.05f, 16f, 0.07f, 0.0f, 1, 0xFFFFC107.toInt(), 0xFFFFE082.toInt()),
+                  SnakeSpec(0.50f, 0.07f, 20f, 0.05f, 0.4f, -1, 0xFFFFFFFF.toInt(), 0xFFE0E0E0.toInt()),
+                  SnakeSpec(0.84f, 0.05f, 16f, 0.09f, 0.7f, 1, 0xFFFF6F00.toInt(), 0xFFFFB300.toInt()),
+                  SnakeSpec(0.33f, 0.04f, 11f, 0.11f, 0.2f, -1, 0xFF8E0B1F.toInt(), 0xFFB71C32.toInt()),
+                  SnakeSpec(0.68f, 0.04f, 11f, 0.06f, 0.9f, 1, 0xFFFFD54F.toInt(), 0xFFFFC107.toInt())
+              )
+
+              override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                  super.onSizeChanged(w, h, oldw, oldh)
+                  val wf = w.toFloat()
+                  val hf = h.toFloat()
+                  bg = RadialGradient(
+                      wf * 0.5f, hf * 0.5f, max(wf, hf) * 0.7f,
+                      0xFFE53950.toInt(), 0xFF9E0B22.toInt(), Shader.TileMode.CLAMP
+                  )
+
+                  // Ay
+                  val cx = wf * 0.84f
+                  val cy = hf * 0.27f
+                  val r = hf * 0.2f
+                  crescent.reset()
+                  val outer = Path()
+                  outer.addCircle(cx, cy, r, Path.Direction.CW)
+                  val inner = Path()
+                  inner.addCircle(cx + r * 0.38f, cy, r * 0.82f, Path.Direction.CW)
+                  outer.op(inner, Path.Op.DIFFERENCE)
+                  crescent.set(outer)
+
+                  // Yildiz
+                  val sx = cx + r * 0.5f
+                  val sy = cy
+                  val ro = r * 0.3f
+                  val ri = ro * 0.4f
+                  star.reset()
+                  for (i in 0 until 10) {
+                      val ang = -PI / 2 + i * PI / 5
+                      val rad = if (i % 2 == 0) ro else ri
+                      val px = (sx + rad * cos(ang)).toFloat()
+                      val py = (sy + rad * sin(ang)).toFloat()
+                      if (i == 0) star.moveTo(px, py) else star.lineTo(px, py)
+                  }
+                  star.close()
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+
+                  paint.style = Paint.Style.FILL
+                  paint.shader = bg
+                  paint.color = 0xFFC8102E.toInt()
+                  canvas.drawRect(0f, 0f, w, h, paint)
+                  paint.shader = null
+
+                  paint.color = Color.WHITE
+                  paint.alpha = 90
+                  canvas.drawPath(crescent, paint)
+                  canvas.drawPath(star, paint)
+
+                  val t = (SystemClock.uptimeMillis() % 200000L) / 1000f
+                  for (s in snakes) drawSnake(canvas, s, t, w, h)
+
+                  if (isShown) postInvalidateOnAnimation()
+              }
+
+              private fun drawSnake(c: Canvas, s: SnakeSpec, t: Float, w: Float, h: Float) {
+                  val r = s.r * density
+                  val gap = r * 1.5f
+                  val n = 28
+                  val span = w + n * gap * 2f
+                  val prog = (t * s.speed + s.phase) % 1f
+                  val headX = if (s.dir > 0) -n * gap + prog * span else w + n * gap - prog * span
+
+                  for (i in n - 1 downTo 0) {
+                      val x = headX - s.dir * i * gap
+                      val y = s.y * h + sin(x / w * 7f + t * 1.6f + s.phase * 6f) * s.amp * h
+                      val rr = if (i == 0) r * 1.15f else r * (1f - i * 0.012f)
+                      paint.color = if (i % 2 == 0) s.c1 else s.c2
+                      c.drawCircle(x, y, rr, paint)
+                  }
+
+                  // Kafa ve gozler
+                  val hy = s.y * h + sin(headX / w * 7f + t * 1.6f + s.phase * 6f) * s.amp * h
+                  val ex = headX + s.dir * r * 0.4f
+                  for (side in intArrayOf(-1, 1)) {
+                      val ey = hy + side * r * 0.45f
+                      paint.color = Color.WHITE
+                      c.drawCircle(ex, ey, r * 0.32f, paint)
+                      paint.color = Color.BLACK
+                      c.drawCircle(ex + s.dir * r * 0.1f, ey, r * 0.16f, paint)
+                  }
+              }
+          }
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/bg_boost.xml')"
+          cat > 'app/src/main/res/drawable/bg_boost.xml' <<'SSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <selector xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:state_pressed="true">
+                  <shape android:shape="oval">
+                      <solid android:color="#FFA000" />
+                      <stroke android:width="4dp" android:color="#C8102E" />
+                  </shape>
+              </item>
+              <item>
+                  <shape android:shape="oval">
+                      <solid android:color="#FFC107" />
+                      <stroke android:width="4dp" android:color="#C8102E" />
+                  </shape>
+              </item>
+          </selector>
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/bg_boost_ring.xml')"
+          cat > 'app/src/main/res/drawable/bg_boost_ring.xml' <<'SSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item>
+                  <shape android:shape="oval">
+                      <stroke android:width="6dp" android:color="#C8102E" />
+                  </shape>
+              </item>
+              <item android:bottom="7dp" android:left="7dp" android:right="7dp" android:top="7dp">
+                  <shape android:shape="oval">
+                      <stroke android:width="3dp" android:color="#FFFFFF" />
+                  </shape>
+              </item>
+          </layer-list>
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/bg_input.xml')"
+          cat > 'app/src/main/res/drawable/bg_input.xml' <<'SSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#FFFFFF" />
+              <corners android:radius="18dp" />
+              <stroke android:width="3dp" android:color="#FFC107" />
+          </shape>
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/bg_yellow_btn.xml')"
+          cat > 'app/src/main/res/drawable/bg_yellow_btn.xml' <<'SSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <selector xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:state_pressed="true">
+                  <shape android:shape="rectangle">
+                      <solid android:color="#FFA000" />
+                      <corners android:radius="18dp" />
+                      <stroke android:width="3dp" android:color="#C8102E" />
+                  </shape>
+              </item>
+              <item>
+                  <shape android:shape="rectangle">
+                      <solid android:color="#FFC107" />
+                      <corners android:radius="18dp" />
+                      <stroke android:width="3dp" android:color="#C8102E" />
+                  </shape>
+              </item>
+          </selector>
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/res/layout/activity_main.xml')"
+          cat > 'app/src/main/res/layout/activity_main.xml' <<'SSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#000000">
+
+              <WebView
+                  android:id="@+id/webView"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent" />
+
+              <!-- Oyun kontrolleri -->
+              <FrameLayout
+                  android:id="@+id/controls"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:visibility="gone">
+
+                  <!-- Sol alt: HIZ (halkali, buyuk) -->
+                  <FrameLayout
+                      android:layout_width="150dp"
+                      android:layout_height="150dp"
+                      android:layout_gravity="bottom|start"
+                      android:layout_marginBottom="20dp"
+                      android:layout_marginStart="28dp">
+
+                      <View
+                          android:id="@+id/boostRing"
+                          android:layout_width="150dp"
+                          android:layout_height="150dp"
+                          android:background="@drawable/bg_boost_ring" />
+
+                      <Button
+                          android:id="@+id/btnBoost"
+                          android:layout_width="116dp"
+                          android:layout_height="116dp"
+                          android:layout_gravity="center"
+                          android:background="@drawable/bg_boost"
+                          android:stateListAnimator="@null"
+                          android:text="HIZ"
+                          android:textColor="#C8102E"
+                          android:textSize="24sp"
+                          android:textStyle="bold" />
+                  </FrameLayout>
+
+                  <!-- Sag orta: zoom (+ ustte, - altta) -->
+                  <LinearLayout
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_gravity="end|center_vertical"
+                      android:layout_marginEnd="20dp"
+                      android:gravity="center_horizontal"
+                      android:orientation="vertical">
+
+                      <Button
+                          android:id="@+id/btnZoomIn"
+                          android:layout_width="64dp"
+                          android:layout_height="64dp"
+                          android:background="@drawable/bg_yellow_btn"
+                          android:stateListAnimator="@null"
+                          android:text="+"
+                          android:textColor="#C8102E"
+                          android:textSize="28sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/zoomLabel"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="8dp"
+                          android:layout_marginTop="8dp"
+                          android:text="x1.00"
+                          android:textColor="#FFC107"
+                          android:textSize="13sp"
+                          android:textStyle="bold" />
+
+                      <Button
+                          android:id="@+id/btnZoomOut"
+                          android:layout_width="64dp"
+                          android:layout_height="64dp"
+                          android:background="@drawable/bg_yellow_btn"
+                          android:stateListAnimator="@null"
+                          android:text="−"
+                          android:textColor="#C8102E"
+                          android:textSize="28sp"
+                          android:textStyle="bold" />
+                  </LinearLayout>
+              </FrameLayout>
+
+              <!-- Giris paneli -->
+              <FrameLayout
+                  android:id="@+id/startPanel"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:clickable="true"
+                  android:focusable="true">
+
+                  <com.smashslither.web.SnakeArtView
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent" />
+
+                  <LinearLayout
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_gravity="center"
+                      android:gravity="center_horizontal"
+                      android:orientation="vertical">
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:shadowColor="#FFC107"
+                          android:shadowDx="0"
+                          android:shadowDy="4"
+                          android:shadowRadius="6"
+                          android:text="TURKISH SMASH"
+                          android:textColor="#FFFFFF"
+                          android:textSize="40sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="14dp"
+                          android:letterSpacing="0.3"
+                          android:text="YILAN ARENASI"
+                          android:textColor="#FFC107"
+                          android:textSize="15sp"
+                          android:textStyle="bold" />
+
+                      <EditText
+                          android:id="@+id/nickInput"
+                          android:layout_width="320dp"
+                          android:layout_height="52dp"
+                          android:background="@drawable/bg_input"
+                          android:gravity="center"
+                          android:hint="Takma adın"
+                          android:imeOptions="actionDone"
+                          android:inputType="text"
+                          android:maxLength="20"
+                          android:singleLine="true"
+                          android:textColor="#222222"
+                          android:textColorHint="#888888"
+                          android:textSize="18sp" />
+
+                      <Button
+                          android:id="@+id/btnPlay"
+                          android:layout_width="320dp"
+                          android:layout_height="60dp"
+                          android:layout_marginTop="12dp"
+                          android:background="@drawable/bg_yellow_btn"
+                          android:stateListAnimator="@null"
+                          android:text="OYNA"
+                          android:textColor="#C8102E"
+                          android:textSize="22sp"
+                          android:textStyle="bold" />
+                  </LinearLayout>
+              </FrameLayout>
+          </FrameLayout>
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/res/values/styles.xml')"
+          cat > 'app/src/main/res/values/styles.xml' <<'SSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar" />
+          </resources>
+          SSEOF
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'SSEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          SSEOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'SSEOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          SSEOF
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'SSEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "SmashSlitherWeb"
+          include(":app")
+          SSEOF
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: APK derle
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SmashSlitherWeb-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Release olustur (telefondan direkt indirmek icin)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "apk-${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "Turkish Smash ${{ github.run_number }}" --notes "APK"
