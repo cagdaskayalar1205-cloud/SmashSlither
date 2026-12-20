@@ -1,0 +1,344 @@
+name: APK olustur
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Proje dosyalarini yaz
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'SSEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.smashslither.web"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.smashslither.web"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'SSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="SmashSlither Web"
+                  android:theme="@style/AppTheme"
+                  android:usesCleartextTraffic="false">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:screenOrientation="sensorLandscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/smashslither/web/MainActivity.kt')"
+          cat > 'app/src/main/java/com/smashslither/web/MainActivity.kt' <<'SSEOF'
+          package com.smashslither.web
+
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.os.Bundle
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.webkit.WebChromeClient
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.Button
+          import android.widget.TextView
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+
+              private lateinit var webView: WebView
+              private lateinit var zoomLabel: TextView
+
+              // Zoom sinirlari: hafif yakin / hafif uzak (adil kalsin diye dar tutuldu)
+              private val zoomMin = 0.75f
+              private val zoomMax = 1.5f
+              private val zoomStep = 1.125f
+              private var zoom = 1.0f
+
+              @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  setContentView(R.layout.activity_main)
+                  enterImmersive()
+
+                  webView = findViewById(R.id.webView)
+                  zoomLabel = findViewById(R.id.zoomLabel)
+
+                  webView.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      mediaPlaybackRequiresUserGesture = false
+                      mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                      cacheMode = WebSettings.LOAD_DEFAULT
+                  }
+                  webView.webChromeClient = WebChromeClient()
+                  webView.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView?, url: String?) {
+                          injectHelper()
+                          applyZoom()
+                      }
+                  }
+                  webView.loadUrl("https://slither.io")
+
+                  findViewById<Button>(R.id.btnZoomIn).setOnClickListener {
+                      zoom = (zoom * zoomStep).coerceAtMost(zoomMax)
+                      applyZoom()
+                  }
+                  findViewById<Button>(R.id.btnZoomOut).setOnClickListener {
+                      zoom = (zoom / zoomStep).coerceAtLeast(zoomMin)
+                      applyZoom()
+                  }
+
+                  // Hiz butonu: basili tutunca hizlan, birakinca dur
+                  findViewById<Button>(R.id.btnBoost).setOnTouchListener { v, ev ->
+                      when (ev.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              v.isPressed = true
+                              js("if(window.setAcceleration){window.setAcceleration(1);}")
+                          }
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                              v.isPressed = false
+                              js("if(window.setAcceleration){window.setAcceleration(0);}")
+                          }
+                      }
+                      true
+                  }
+              }
+
+              // Sayfaya, oyunun kendi zoom degiskenini (gsc) ayarlayan kucuk bir dongu ekler.
+              private fun injectHelper() {
+                  js(
+                      """
+                      (function(){
+                        if (window.__ss) return;
+                        window.__ss = { zoom: 1 };
+                        var lastSet = null;
+                        var base = null;
+                        setInterval(function(){
+                          try {
+                            if (typeof window.gsc !== 'number') return;
+                            // Oyun degeri kendisi degistirdiyse yeni taban olarak al
+                            if (lastSet === null || window.gsc !== lastSet) { base = window.gsc; }
+                            window.gsc = base * window.__ss.zoom;
+                            lastSet = window.gsc;
+                          } catch (e) {}
+                        }, 16);
+                      })();
+                      """.trimIndent()
+                  )
+              }
+
+              private fun applyZoom() {
+                  js("if(window.__ss){window.__ss.zoom=${String.format(Locale.US, "%.4f", zoom)};}")
+                  zoomLabel.text = String.format(Locale.US, "x%.2f", zoom)
+              }
+
+              private fun js(code: String) {
+                  webView.evaluateJavascript(code, null)
+              }
+
+              private fun enterImmersive() {
+                  @Suppress("DEPRECATION")
+                  window.decorView.systemUiVisibility = (
+                      View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          or View.SYSTEM_UI_FLAG_FULLSCREEN
+                          or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                          or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                          or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                      )
+              }
+
+              override fun onWindowFocusChanged(hasFocus: Boolean) {
+                  super.onWindowFocusChanged(hasFocus)
+                  if (hasFocus) enterImmersive()
+              }
+
+              override fun onPause() {
+                  webView.onPause()
+                  super.onPause()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  webView.onResume()
+              }
+
+              override fun onDestroy() {
+                  webView.destroy()
+                  super.onDestroy()
+              }
+          }
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/res/layout/activity_main.xml')"
+          cat > 'app/src/main/res/layout/activity_main.xml' <<'SSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#000000">
+
+              <WebView
+                  android:id="@+id/webView"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent" />
+
+              <!-- Sol alt: zoom -->
+              <LinearLayout
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_gravity="bottom|start"
+                  android:layout_margin="16dp"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal">
+
+                  <Button
+                      android:id="@+id/btnZoomOut"
+                      android:layout_width="64dp"
+                      android:layout_height="64dp"
+                      android:alpha="0.7"
+                      android:text="−"
+                      android:textSize="26sp" />
+
+                  <TextView
+                      android:id="@+id/zoomLabel"
+                      android:layout_width="56dp"
+                      android:layout_height="wrap_content"
+                      android:gravity="center"
+                      android:text="x1.0"
+                      android:textColor="#FFFFFF"
+                      android:textSize="14sp" />
+
+                  <Button
+                      android:id="@+id/btnZoomIn"
+                      android:layout_width="64dp"
+                      android:layout_height="64dp"
+                      android:alpha="0.7"
+                      android:text="+"
+                      android:textSize="26sp" />
+              </LinearLayout>
+
+              <!-- Sag alt: hiz -->
+              <Button
+                  android:id="@+id/btnBoost"
+                  android:layout_width="96dp"
+                  android:layout_height="96dp"
+                  android:layout_gravity="bottom|end"
+                  android:layout_margin="16dp"
+                  android:alpha="0.7"
+                  android:text="HIZ"
+                  android:textSize="18sp" />
+          </FrameLayout>
+          SSEOF
+          mkdir -p "$(dirname 'app/src/main/res/values/styles.xml')"
+          cat > 'app/src/main/res/values/styles.xml' <<'SSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar" />
+          </resources>
+          SSEOF
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'SSEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          SSEOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'SSEOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          SSEOF
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'SSEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "SmashSlitherWeb"
+          include(":app")
+          SSEOF
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: APK derle
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SmashSlitherWeb-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Release olustur (telefondan direkt indirmek icin)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "apk-${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "SmashSlither Web ${{ github.run_number }}" --notes "APK"
